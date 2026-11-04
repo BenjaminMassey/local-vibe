@@ -1,0 +1,23 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "local",
+  "defaultModel": "qwen3.8-27b",
+  "defaultThinkingLevel": "medium",
+  "enabledModels": [
+    "local/*"
+  ],
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 20480,
+    "keepRecentTokens": 20000
+  },
+  "httpIdleTimeoutMs": 600000,
+  "enableAnalytics": false,
+  "enableInstallTelemetry": false,
+  "extensions": [
+    "-builtin:llama.cpp"
+  ],
+  "packages": [
+    "npm:pi-web-access"
+  ]
+}
