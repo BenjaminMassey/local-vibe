@@ -10,6 +10,14 @@
 # The server is started if needed and stopped when pi exits, unless it was
 # already running (or VIBE_KEEP_HOST=1).
 #
+# Ctrl+C:  while the model loads   cancel and stop the server
+#          inside pi               pi's keys: Esc aborts the agent, Ctrl+C clears
+#                                  the editor, Ctrl+C twice / Ctrl+D quits
+#          while shutting down     return to the shell now; the server finishes
+#                                  stopping in the background
+# Servers run in their own session (setsid), so stray Ctrl+C presses never reach
+# them directly; only this script starts and stops them.
+#
 # Env: VIBE_BACKEND=strata|llama (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
 #   strata: STRATA_PRESET, VIBE_THINKING, VIBE_MAX_TOKENS, VIBE_IMAGES, STRATA_API_KEY
 #   llama:  PORT (default 11434), ALIAS (model id, default qwen3.8-27b), VIBE_LOG,
@@ -40,33 +48,72 @@ LLAMA_URL="http://127.0.0.1:$LLAMA_PORT"
 llama_healthy() { curl -sf "$LLAMA_URL/health" 2>/dev/null | grep -q '"ok"'; }
 strata_up() { command -v strata >/dev/null && "$HERE/host-strata.sh" status >/dev/null 2>&1; }
 
+# Wait for a child, but return 130 at once if Ctrl+C sets INTERRUPTED.
+# (A plain foreground command would delay the INT trap until it finished.)
+INTERRUPTED=0
+wait_pid() {
+  local pid=$1 rc
+  while :; do
+    rc=0; wait "$pid" 2>/dev/null || rc=$?
+    kill -0 "$pid" 2>/dev/null || return "$rc"
+    [ "$INTERRUPTED" = 1 ] && return 130
+  done
+}
+
 # Stop whatever we started when the script exits (quit, Ctrl+C, error).
 STARTED=""          # "strata" or "llama" once we start a server
-LLAMA_PID=""
+LLAMA_PID=""        # llama-server (its own session leader)
+START_PID=""        # host-strata.sh start (its own session leader)
 cleanup() {
-  trap - EXIT INT TERM HUP
-  [ "${VIBE_KEEP_HOST:-0}" = 1 ] && return
+  local rc=$?
+  trap - EXIT TERM HUP
+  INTERRUPTED=0
+  trap 'INTERRUPTED=1' INT
+  if [ -z "$STARTED" ] || [ "${VIBE_KEEP_HOST:-0}" = 1 ]; then
+    [ -n "$STARTED" ] && echo "vibe: leaving the $STARTED server running (VIBE_KEEP_HOST=1)" >&2
+    exit "$rc"
+  fi
+  local stop_pid=""
   case "$STARTED" in
     strata)
-      echo "vibe: stopping Strata..." >&2
-      "$HERE/host-strata.sh" stop >/dev/null 2>&1 || echo "vibe: could not stop Strata; run $HERE/host-strata.sh stop" >&2
+      # Cancel a launch that is still loading, then stop it, detached from the terminal.
+      [ -n "$START_PID" ] && kill -TERM -- "-$START_PID" 2>/dev/null || true
+      echo "vibe: stopping Strata... (Ctrl+C: return now, it keeps stopping in the background)" >&2
+      setsid "$HERE/host-strata.sh" stop </dev/null >/dev/null 2>&1 &
+      stop_pid=$!
       ;;
     llama)
       if [ -n "$LLAMA_PID" ] && kill -0 "$LLAMA_PID" 2>/dev/null; then
-        echo "vibe: stopping llama-server..." >&2
-        kill "$LLAMA_PID"
-        wait "$LLAMA_PID" 2>/dev/null || true
+        echo "vibe: stopping llama-server... (Ctrl+C: return now, it keeps stopping in the background)" >&2
+        kill -TERM -- "-$LLAMA_PID" 2>/dev/null || kill -TERM "$LLAMA_PID" 2>/dev/null || true
+        stop_pid=$LLAMA_PID
       fi
       ;;
   esac
+  if [ -n "$stop_pid" ]; then
+    local src=0
+    wait_pid "$stop_pid" || src=$?
+    if [ "$src" = 130 ] && [ "$INTERRUPTED" = 1 ]; then
+      echo "vibe: still stopping in the background" >&2
+    elif [ "$STARTED" = strata ] && [ "$src" != 0 ]; then
+      echo "vibe: could not stop Strata; run $HERE/host-strata.sh stop" >&2
+    else
+      echo "vibe: stopped" >&2
+    fi
+  fi
+  exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+# Before pi starts, Ctrl+C cancels (cleanup stops anything we started).
+trap 'echo >&2; echo "vibe: cancelled" >&2; exit 130' INT
+trap 'exit 143' TERM HUP
 
 # Run pi in the foreground. Not exec: we need to stay around to stop the server.
-# While pi runs it owns Ctrl+C (cancel / quit), so we ignore SIGINT until it exits.
+# pi puts the terminal in raw mode and reads Ctrl+C as a key; if a SIGINT still
+# reaches us (e.g. `pi -p`), pi handles it and we carry on to the cleanup.
 run_pi() {
   export PI_SKIP_VERSION_CHECK=1
+  echo "vibe: in pi, Esc aborts the agent; Ctrl+C twice or Ctrl+D quits" >&2
   trap 'true' INT
   set +e
   "$PI" "$@"
@@ -90,7 +137,7 @@ run_llama() {
     else
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting llama-server (log: $log)..." >&2
-      PORT="$LLAMA_PORT" "$HERE/host-llama.sh" >"$log" 2>&1 &
+      PORT="$LLAMA_PORT" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
       LLAMA_PID=$!
       STARTED=llama
     fi
@@ -124,7 +171,11 @@ run_strata() {
       exit 1
     fi
     STARTED=strata
-    "$HERE/host-strata.sh" start | grep -v 'sk-strata' >&2 || true
+    # Background + wait so Ctrl+C cancels at once; output minus the API key line.
+    setsid "$HERE/host-strata.sh" start </dev/null > >(grep --line-buffered -v 'sk-strata' >&2) &
+    START_PID=$!
+    wait "$START_PID" || true
+    START_PID=""
     strata_up || { echo "vibe: Strata failed to start (see 'strata logs')" >&2; exit 1; }
   fi
 

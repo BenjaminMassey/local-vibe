@@ -27,6 +27,17 @@ is running. Both use the same Pi sessions, so `-c` works across backends.
 
 Set `VIBE_BACKEND=llama` to change the default backend.
 
+**Keys:**
+
+| When | Key | Does |
+|---|---|---|
+| Model loading | Ctrl+C | Cancel and stop the server |
+| In Pi | Esc | Abort the agent's current turn |
+| In Pi | Ctrl+C / Ctrl+C twice / Ctrl+D | Clear the editor / quit / quit (empty editor) |
+| Shutting down | Ctrl+C | Return to the shell now; the server keeps stopping in the background |
+
+Extra Ctrl+C presses can't interrupt a shutdown: the server runs in its own session.
+
 | File | Purpose |
 |---|---|
 | `vibe.sh` | Launcher (see the header for all env options) |
