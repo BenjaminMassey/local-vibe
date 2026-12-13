@@ -4,8 +4,8 @@ The [Pi](https://pi.dev/) coding agent against a local model, with one of two ba
 
 | Backend | Server | Model |
 |---|---|---|
-| `strata` (default) | Strata (`strata launch`) | Qwen3.8-Flash-Next |
-| `llama` | llama.cpp `llama-server` (Vulkan) | Qwen3.8-27B |
+| `llama` (default) | llama.cpp `llama-server` (Vulkan) | Qwen4-35B-A3B (Unsloth UD-IQ3_S) |
+| `strata` | Strata (`strata launch`) | whatever its preset launches |
 
 ## Usage
 
@@ -13,10 +13,10 @@ The [Pi](https://pi.dev/) coding agent against a local model, with one of two ba
 alias vibe='/path/to/vibe.sh'   # in ~/.bashrc
 
 cd some/project
-vibe                  # Strata
-vibe llama            # llama.cpp
-vibe -c               # continue the last Pi session (Strata)
-vibe llama -c         # continue the last Pi session (llama.cpp)
+vibe                  # llama.cpp
+vibe strata           # Strata
+vibe -c               # continue the last Pi session (llama.cpp)
+vibe strata -c        # continue the last Pi session (Strata)
 vibe --thinking off   # any other args go straight to pi
 ```
 
@@ -25,7 +25,7 @@ stops the server when Pi exits (only if it started it; `VIBE_KEEP_HOST=1` keeps 
 running). The backends share the GPU, so it refuses to start one while the other
 is running. Both use the same Pi sessions, so `-c` works across backends.
 
-Set `VIBE_BACKEND=llama` to change the default backend.
+Set `VIBE_BACKEND=strata` to change the default backend.
 
 **Keys:**
 
@@ -87,10 +87,10 @@ curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.s
 strata launch
 ```
 
-In the `strata launch` screens, set up from the beginning and pick
-**Qwen3.8-Flash-Next (Gyro)** at size **Gyro-M** with 128K context. Save it as a preset
-named `Gyro-M 128K`. The first run downloads the engine and model (~93 GB) and tunes it.
-Then stop it with `strata launch --stop`, so `vibe.sh` can start and stop it itself.
+In the `strata launch` screens, pick a model and size, and save it as a preset
+named `Gyro-M 128K` (or set `STRATA_PRESET` to your preset's name). The first run
+downloads the engine and model and tunes it. Then stop it with `strata launch --stop`,
+so `vibe.sh` can start and stop it itself.
 
 - To use a different preset, set `STRATA_PRESET`. List presets with
   `strata launch --list-presets`.
@@ -99,23 +99,36 @@ Then stop it with `strata launch --stop`, so `vibe.sh` can start and stop it its
 
 ### 2b. llama.cpp
 
-Default paths are set in `host-llama.sh`. Override them with `LLAMA_DIR`, `MODEL` and
-`MMPROJ` (`MMPROJ=` with no value runs text-only).
+Default paths are set in `host-llama.sh`. Override them with `LLAMA_DIR`, `MODEL_DIR`,
+`QUANT`, `MODEL` and `MMPROJ` (`MMPROJ=` with no value runs text-only).
 
 ```bash
-# Vulkan build of llama.cpp: unpack a release (llama-*-bin-ubuntu-vulkan-x64) from
+# Vulkan build of llama.cpp with Qwen4 support (build 12973 or newer; needs `--ple`):
+# unpack a release (llama-*-bin-ubuntu-vulkan-x64) from
 # https://github.com/ggml-org/llama.cpp/releases into ~/Development/ai/tools/llama-cpp/
 
-M=~/Development/ai/models/llm; mkdir -p $M
-U=https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main
-curl -L -o $M/Qwen3.8-27B-IQ4_XS.gguf       $U/Qwen3.8-27B-UD-IQ4_XS.gguf   # 15.7 GB
-curl -L -o $M/Qwen3.8-27b-mmproj-F16.gguf   $U/mmproj-F16.gguf              # vision, 0.9 GB
+cd ~/Development/ai/models/llm
+pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
+    --include "UD-IQ3_S/*" --local-dir Qwen4-35B-A3B-GGUF     # 18.3 GB + 11.5 GB
+pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
+    mmproj-F16.gguf --local-dir Qwen4-35B-A3B-GGUF            # vision, 0.9 GB
 ```
 
+- Each quant is two files. `-00001` is the model and goes to VRAM. `-00002` is only
+  the 20B n-gram "engram" table, which `host-llama.sh` keeps in system RAM
+  (`--override-tensor per_layer_token_embd=CPU`), so it costs RAM, not VRAM. To use a
+  more precise table from the repo's `engram/` folder, set `PLE=<path>`.
 - `pi/models.json` defines the `local` provider: `http://127.0.0.1:11434/v1`, model
-  `qwen3.8-27b`, `contextWindow: 131072`. **If you change `CTX` in `host-llama.sh`,
+  `qwen4-35b-a3b`, `contextWindow: 131072`. **If you change `CTX` in `host-llama.sh`,
   change `contextWindow` to match.** Otherwise compaction triggers at the wrong point.
-- The defaults are tuned for a 20 GB GPU: 128K context, q4_0 KV cache, MTP speculative
-  decoding, and the vision projector on CPU. For less VRAM, lower `CTX`.
+- Thinking: Pi's `--thinking off|low|high|xhigh` is sent as Qwen4's `reasoning_effort`
+  (Pi's `minimal`/`medium` aren't supported). The default is `high`, Qwen4's own default.
+  Sampling follows Qwen's recommendations (thinking: temp 1.0, top-p 0.95; off: temp 0.7,
+  top-p 0.8, presence penalty 1.5).
+- The defaults are tuned for a 20 GB GPU: 128K context (~19.4 GB VRAM incl. desktop),
+  q8_0 KV cache, and the vision projector on CPU. Measured: ~74 tok/s decode, ~60 tok/s
+  and ~1,000 tok/s prefill at 124K tokens. `CTX=196608` also fits with ~0.7 GB to spare.
+- MTP speculative decoding is off (`MTP_N=0`): with only 3B active parameters, it was
+  slower here (~46 tok/s at `MTP_N=3`).
 - With Resizable BAR off, keep `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (the script's
   default). Without it, decode speed drops by about 6x.

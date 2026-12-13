@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # vibe.sh — run the Pi coding agent against a local model server.
 #
-# Usage: vibe.sh [strata|llama] [pi args...]      (backend defaults to strata)
-#   vibe.sh                   Strata (Qwen3.8-Flash-Next)
-#   vibe.sh llama             llama.cpp (Qwen3.8-27B)
-#   vibe.sh -c                continue the last Pi session (Strata)
-#   vibe.sh llama -c          continue the last Pi session (llama.cpp)
+# Usage: vibe.sh [llama|strata] [pi args...]      (backend defaults to llama)
+#   vibe.sh                   llama.cpp (Qwen4-35B-A3B)
+#   vibe.sh strata            Strata (the model of STRATA_PRESET)
+#   vibe.sh -c                continue the last Pi session (llama.cpp)
+#   vibe.sh --thinking xhigh  Qwen4 effort: off | low | high (default) | xhigh
 #
 # The server is started if needed and stopped when pi exits, unless it was
 # already running (or VIBE_KEEP_HOST=1).
@@ -18,9 +18,9 @@
 # Servers run in their own session (setsid), so stray Ctrl+C presses never reach
 # them directly; only this script starts and stops them.
 #
-# Env: VIBE_BACKEND=strata|llama (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
+# Env: VIBE_BACKEND=llama|strata (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
 #   strata: STRATA_PRESET, VIBE_THINKING, VIBE_MAX_TOKENS, VIBE_IMAGES, STRATA_API_KEY
-#   llama:  PORT (default 11434), ALIAS (model id, default qwen3.8-27b), VIBE_LOG,
+#   llama:  PORT (default 11434), ALIAS (model id, default qwen4-35b-a3b), VIBE_LOG,
 #           plus anything host-llama.sh reads (CTX, KV_TYPE, MTP_N, MMPROJ, ...)
 #
 # Strata mode does NOT modify ~/.pi/agent: it builds an overlay agent dir
@@ -31,7 +31,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
-BACKEND="${VIBE_BACKEND:-strata}"
+BACKEND="${VIBE_BACKEND:-llama}"
 case "${1:-}" in
   strata|llama) BACKEND="$1"; shift ;;
 esac
@@ -123,7 +123,7 @@ run_pi() {
 # ---------------------------------------------------------------- llama.cpp
 run_llama() {
   local log="${VIBE_LOG:-$HERE/logs/llama-server.log}"
-  local model="${ALIAS:-qwen3.8-27b}"
+  local model="${ALIAS:-qwen4-35b-a3b}"
 
   if llama_healthy; then
     echo "vibe: using llama-server already running on $LLAMA_URL" >&2

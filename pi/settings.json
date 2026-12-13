@@ -1,8 +1,8 @@
 {
   "$schema": "https://pi.dev/schemas/settings.schema.json",
   "defaultProvider": "local",
-  "defaultModel": "qwen3.8-27b",
-  "defaultThinkingLevel": "medium",
+  "defaultModel": "qwen4-35b-a3b",
+  "defaultThinkingLevel": "high",
   "enabledModels": [
     "local/*"
   ],

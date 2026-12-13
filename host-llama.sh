@@ -1,27 +1,39 @@
 #!/usr/bin/env bash
-# Host Qwen3.8-27B (Unsloth IQ4_XS, MTP head included) on llama.cpp Vulkan
+# Host Qwen4-35B-A3B (Unsloth UD-IQ3_S) on llama.cpp Vulkan
 # for the Pi coding agent. OpenAI-compatible API at http://$HOST:$PORT/v1
 #
 # Any setting can be overridden from the environment, e.g.:
 #   CTX=65536 ./host-llama.sh
+#   CTX=196608 ./host-llama.sh                       # 192K: fits, but only ~0.7 GB VRAM headroom
 #   MMPROJ= ./host-llama.sh                          # text-only
-#   CTX=98304 MMPROJ_OFFLOAD=1 ./host-llama.sh       # vision on GPU (fast images, less context)
+#   MMPROJ_OFFLOAD=1 ./host-llama.sh                 # vision on GPU (fast images, less VRAM)
 set -euo pipefail
 
 LLAMA_DIR="${LLAMA_DIR:-$HOME/Development/ai/tools/llama-cpp}"
-MODEL="${MODEL:-$HOME/Development/ai/models/llm/Qwen3.8-27B-IQ4_XS.gguf}"
+MODEL_DIR="${MODEL_DIR:-$HOME/Development/ai/models/llm/Qwen4-35B-A3B-GGUF}"
+QUANT="${QUANT:-UD-IQ3_S}"
+# The quant is two files: -00001 holds the model (goes to VRAM), -00002 holds
+# only the 20B n-gram "engram" table (per_layer_token_embd), which stays in
+# system RAM (see --override-tensor below). llama.cpp finds -00002 next to -00001.
+MODEL="${MODEL:-$MODEL_DIR/$QUANT/Qwen4-35B-A3B-$QUANT-00001-of-00002.gguf}"
+# Optional: a different-precision engram table (unsloth's engram/*.gguf_file),
+# loaded with --ple in place of the quant's own -00002 file. Costs RAM, not VRAM.
+PLE="${PLE:-}"
 # Vision projector. Set MMPROJ= (empty) to run text-only.
-MMPROJ="${MMPROJ-$HOME/Development/ai/models/llm/Qwen3.8-27b-mmproj-F16.gguf}"
-ALIAS="${ALIAS:-qwen3.8-27b}"
+MMPROJ="${MMPROJ-$MODEL_DIR/mmproj-F16.gguf}"
+ALIAS="${ALIAS:-qwen4-35b-a3b}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-11434}"
 
-CTX="${CTX:-131072}"       # 128K: ~18.9 GB VRAM incl. desktop (~1.5 GB free)
-# 0 = run the vision projector on CPU: saves ~1.2 GB VRAM, images take ~13 s
-# instead of ~2 s. With 1, CTX must drop to ~96K to fit.
+CTX="${CTX:-131072}"       # 128K: ~19.4 GB VRAM incl. desktop (~1 GB free). Each
+                           # extra 64K costs ~0.35 GB; 256K leaves <0.4 GB, too tight.
+# 0 = run the vision projector on CPU: saves ~1.2 GB VRAM, images are slower.
 MMPROJ_OFFLOAD="${MMPROJ_OFFLOAD:-0}"
-KV_TYPE="${KV_TYPE:-q4_0}" # q4_0: +0.14% PPL vs f16, same decode speed, ~15% slower prefill at depth
-MTP_N="${MTP_N:-3}"        # MTP draft depth; 3 measured best here (2 ~same), 0 disables
+KV_TYPE="${KV_TYPE:-q8_0}" # KV is small on this hybrid model, so keep it near-lossless
+# MTP draft depth (the head is built into the quant). Off by default: on this
+# 3B-active MoE, verifying drafts costs more than it saves (measured ~46 tok/s
+# with MTP_N=3 vs ~74 tok/s without).
+MTP_N="${MTP_N:-0}"
 
 # Resizable BAR is off on this machine, so the CPU-visible VRAM window is only
 # 256 MiB. Without this, llama.cpp places buffers (e.g. the recurrent state) in
@@ -36,16 +48,25 @@ if [[ -n "$MMPROJ" ]]; then
   fi
 fi
 
+ple_args=()
+if [[ -n "$PLE" ]]; then
+  ple_args=(--ple "$PLE")
+fi
+
 spec_args=()
 if [[ "$MTP_N" -gt 0 ]]; then
   spec_args=(--spec-type draft-mtp --spec-draft-n-max "$MTP_N")
 fi
 
+# Sampling: Qwen4's recommended thinking-mode defaults. Pi sends its own
+# per-request values (pi/models.json), which take precedence.
 exec "$LLAMA_DIR/llama-server" \
   --model "$MODEL" \
+  "${ple_args[@]}" \
   --alias "$ALIAS" \
   --host "$HOST" --port "$PORT" \
   --n-gpu-layers 999 \
+  --override-tensor per_layer_token_embd=CPU \
   --ctx-size "$CTX" \
   --flash-attn on \
   --cache-type-k "$KV_TYPE" --cache-type-v "$KV_TYPE" \
@@ -53,5 +74,5 @@ exec "$LLAMA_DIR/llama-server" \
   --jinja \
   "${mm_args[@]}" \
   "${spec_args[@]}" \
-  --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.0 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 \
   "$@"

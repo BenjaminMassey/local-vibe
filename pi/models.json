@@ -11,20 +11,29 @@
         "supportsUsageInStreaming": true,
         "supportsStrictMode": false,
         "maxTokensField": "max_tokens",
-        "thinkingFormat": "qwen-chat-template"
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "enable_thinking": {
+            "$var": "thinking.enabled"
+          },
+          "reasoning_effort": {
+            "$var": "thinking.effort"
+          },
+          "preserve_thinking": true
+        }
       },
       "models": [
         {
-          "id": "qwen3.8-27b",
-          "name": "Qwen3.8 27B (local llama.cpp)",
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4 35B-A3B (local llama.cpp)",
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "off",
             "minimal": null,
-            "low": null,
-            "medium": "medium",
-            "high": null,
-            "xhigh": null
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh"
           },
           "input": [
             "text",
@@ -39,7 +48,7 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "samplingParams": {
-            "temperature": 0.6,
+            "temperature": 1.0,
             "top_p": 0.95,
             "top_k": 20,
             "min_p": 0.0,
@@ -48,7 +57,8 @@
           "samplingParamsByThinkingLevel": {
             "off": {
               "temperature": 0.7,
-              "top_p": 0.8
+              "top_p": 0.8,
+              "presence_penalty": 1.5
             }
           },
           "inputLimits": {
