@@ -1,10 +1,11 @@
 # local-vibe
 
-The [Pi](https://pi.dev/) coding agent against a local model, with one of two backends:
+The [Pi](https://pi.dev/) coding agent against a local model, with one of three backends:
 
 | Backend | Server | Model |
 |---|---|---|
 | `llama` (default) | llama.cpp `llama-server` (Vulkan) | Qwen4-35B-A3B (Unsloth UD-IQ3_S) |
+| `radiance` | [radiance](https://codeberg.org/StillDeadcode/radiance) (ROCm/HIP) | Qwen4-35B-A3B (IQ4R-V4) |
 | `strata` | Strata (`strata launch`) | whatever its preset launches |
 
 ## Usage
@@ -14,6 +15,7 @@ alias vibe='/path/to/vibe.sh'   # in ~/.bashrc
 
 cd some/project
 vibe                  # llama.cpp
+vibe radiance         # radiance
 vibe strata           # Strata
 vibe -c               # continue the last Pi session (llama.cpp)
 vibe strata -c        # continue the last Pi session (Strata)
@@ -22,10 +24,10 @@ vibe --thinking off   # any other args go straight to pi
 
 `vibe.sh` starts the server if needed, opens Pi in the current directory, and
 stops the server when Pi exits (only if it started it; `VIBE_KEEP_HOST=1` keeps it
-running). The backends share the GPU, so it refuses to start one while the other
-is running. Both use the same Pi sessions, so `-c` works across backends.
+running). The backends share the GPU, so it refuses to start one while another
+is running. All of them use the same Pi sessions, so `-c` works across backends.
 
-Set `VIBE_BACKEND=strata` to change the default backend.
+Set `VIBE_BACKEND=radiance` (or `strata`) to change the default backend.
 
 **Keys:**
 
@@ -43,6 +45,7 @@ Extra Ctrl+C presses can't interrupt a shutdown: the server runs in its own sess
 | `vibe.sh` | Launcher (see the header for all env options) |
 | `host-strata.sh` | `start` / `stop` / `status` / `restart` a Strata preset (`STRATA_PRESET`, default `Gyro-M 128K`) |
 | `host-llama.sh` | Runs `llama-server` with tuned settings (`CTX`, `KV_TYPE`, `MTP_N`, `MMPROJ`, `PORT`, ...). Log: `logs/llama-server.log` |
+| `host-radiance.sh` | Writes a radiance config (`~/.cache/local-vibe/radiance.yaml`) and runs radiance (`CTX`, `KV_TYPE`, `MTP_N`, `VISION_PLACEMENT`, `HOST_POOL_MIB`, `PORT`, ...). Log: `logs/radiance.log` |
 | `pi/` | Example Pi config: `models.json` (the `local` llama.cpp provider), `settings.json`, `web-search.json` |
 
 ## Setup
@@ -132,3 +135,39 @@ pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
   slower here (~46 tok/s at `MTP_N=3`).
 - With Resizable BAR off, keep `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (the script's
   default). Without it, decode speed drops by about 6x.
+
+### 2c. radiance
+
+Needs ROCm 7.2+ in `/opt/rocm` and a source build of radiance in
+`~/Development/ai/tools/radiance` (override with `RADIANCE_DIR` or `RADIANCE_BIN`).
+On Debian 13, Debian's own HIP 5.7 headers in `/usr/include/hip` shadow ROCm's, so
+configure with `-isystem /opt/rocm/include`:
+
+```bash
+cd ~/Development/ai/tools/radiance
+cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_FLAGS="-isystem /opt/rocm/include"
+cmake --build build
+
+# The model (40 GiB). radiance would also fetch it on first start, but that start
+# would then take as long as the download.
+scripts/hfget.sh davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4 \
+  ~/.cache/radiance/hf/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4
+```
+
+- radiance listens on port 11435 (`VIBE_RADIANCE_PORT`), so it can't be mistaken for
+  llama-server. You don't need to configure Pi: each run writes a `radiance` provider into
+  an overlay at `~/.cache/local-vibe/agent-radiance`, and `~/.pi/agent` is never modified.
+  Its `contextWindow` follows `CTX`.
+- The defaults are tuned for a 20 GB RX 7900 XT with 32 GB RAM: 128K context (int8 KV,
+  1.6 GiB), the vision tower in pinned RAM (`VISION_PLACEMENT=ram`; the GPU reads it once
+  per image), and the 19 GiB n-gram table read in place from the NVMe. About 1 GiB of
+  experts sits in pinned RAM and crosses PCIe.
+- Measured (Resizable BAR on, PCIe 3.0 x16): ~133 tok/s decode on short contexts and
+  ~110 tok/s at 112K tokens. A 112K-token prompt took 24 s (~4,700 tok/s), and its prefix
+  is cached, so the next turn of the same conversation starts within a second.
+- MTP speculative decoding is on at depth 2 (`MTP_N=2`), as the model card recommends.
+- `HOST_POOL_MIB` must stay set. radiance's automatic size is 0 on this machine, and
+  startup then fails with "out of memory".
+- Turn on Resizable BAR ("Above 4G Decoding" + "Re-Size BAR Support"). Without it,
+  radiance keeps kernel arguments in system RAM and every launch reads them over PCIe.
