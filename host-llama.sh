@@ -53,7 +53,7 @@ MTP_N="${MTP_N:-0}"
 # Needed with Resizable BAR off: the CPU-visible VRAM window is then only 256 MiB,
 # llama.cpp places buffers (e.g. the recurrent state) in it, they overflow into
 # system RAM, and decode drops to ~10 tok/s. This machine now has ReBAR on, where
-# the setting shouldn't matter; it stays on because the README's llama.cpp numbers
+# the setting shouldn't matter; it stays on because docs/llama-cpp.md's numbers
 # were measured with it. Set GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM= (empty) to try
 # without. (llama.cpp only checks whether the variable exists, so =0 still disables.)
 if [[ -n "${GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM-1}" ]]; then
