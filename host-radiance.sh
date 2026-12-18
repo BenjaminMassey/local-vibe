@@ -7,6 +7,11 @@
 #   VISION_PLACEMENT=vram ./host-radiance.sh     # vision tower in VRAM (less room for experts)
 #   ./host-radiance.sh --check                   # extra args go to radiance
 #
+# Run by hand, it listens on all interfaces, so other machines on the LAN can use it
+# (`vibe.sh radiance --ip <this machine>`). Set a key; the clients set the same RADIANCE_API_KEY:
+#   RADIANCE_API_KEY=<secret> ./host-radiance.sh
+#   HOST=127.0.0.1 ./host-radiance.sh            # this machine only (what vibe.sh does)
+#
 # Memory layout at the defaults (20 GB RX 7900 XT, 32 GB RAM), from radiance's startup report:
 #   VRAM   16.7 GiB weights (trunk + most experts) + 1.6 GiB KV for 128K context
 #   RAM    ~2.7 GiB pinned: ~1 GiB of experts, the token embedding, the vision tower
@@ -20,8 +25,11 @@ export RADIANCE_HOME="${RADIANCE_HOME:-$RADIANCE_DIR/build/radiance_home}"
 # A local .rad path, or a Hugging Face repo id (fetched into ~/.cache/radiance/hf on first use).
 MODEL="${MODEL:-davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4}"
 ALIAS="${ALIAS:-qwen4-35b-a3b}"
-HOST="${HOST:-127.0.0.1}"
+HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-11435}"
+# If set, every request but /health must carry it (Authorization: Bearer). radiance reads it
+# from the environment (api-key-env), so it is never written to the config file.
+RADIANCE_API_KEY="${RADIANCE_API_KEY:-}"
 
 CTX="${CTX:-131072}"                   # 128K: 1.6 GiB of int8 KV (11.8 KiB a token)
 KV_TYPE="${KV_TYPE:-i8}"               # bf16 | i8 | i6r | i4r | fp8
@@ -42,6 +50,14 @@ MTP_N="${MTP_N:-2}"
 
 [ -x "$RADIANCE_BIN" ] || { echo "host: radiance not built at $RADIANCE_BIN (set RADIANCE_DIR or RADIANCE_BIN)" >&2; exit 1; }
 
+key_line=""
+if [ -n "$RADIANCE_API_KEY" ]; then
+  export RADIANCE_API_KEY
+  key_line="  api-key-env: RADIANCE_API_KEY"
+elif [[ "$HOST" != 127.* && "$HOST" != localhost && "$HOST" != ::1 ]]; then
+  echo "host: WARNING: listening on $HOST with no RADIANCE_API_KEY; anyone who can reach port $PORT can use the model" >&2
+fi
+
 # radiance takes its settings from a YAML file; write one per launch.
 CONF_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe"
 mkdir -p "$CONF_DIR"
@@ -51,6 +67,7 @@ cat >"$CONF" <<EOF
 server:
   host: $HOST
   port: $PORT
+$key_line
 models:
   $ALIAS:
     model: $MODEL

@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # vibe.sh — run the Pi coding agent against a local model server.
 #
-# Usage: vibe.sh [llama|radiance] [pi args...]   (backend defaults to llama)
+# Usage: vibe.sh [llama|radiance] [--ip HOST[:PORT]] [pi args...]   (backend defaults to llama)
 #   vibe.sh                   llama.cpp (Qwen4-35B-A3B)
 #   vibe.sh radiance          radiance (Qwen4-35B-A3B IQ4R-V4, ROCm)
+#   vibe.sh radiance --ip 192.168.0.147
+#                             radiance on another machine (started there with
+#                             ./host-radiance.sh); pi runs here, in this directory
+#   vibe.sh --ip 192.168.0.147
+#                             the same for llama.cpp (./host-llama.sh there)
 #   vibe.sh -c                continue the last Pi session (llama.cpp)
 #   vibe.sh --thinking xhigh  Qwen4 effort: off | low | high (default) | xhigh
 #
-# The server is started if needed and stopped when pi exits, unless it was
-# already running (or VIBE_KEEP_HOST=1).
+# The server is started if needed (listening on 127.0.0.1 only) and stopped when
+# pi exits, unless it was already running (or VIBE_KEEP_HOST=1). A server given with --ip is never
+# started or stopped.
 #
 # Ctrl+C:  while the model loads   cancel and stop the server
 #          inside pi               pi's keys: Esc aborts the agent, Ctrl+C clears
@@ -18,10 +24,13 @@
 # Servers run in their own session (setsid), so stray Ctrl+C presses never reach
 # them directly; only this script starts and stops them.
 #
-# Env: VIBE_BACKEND=llama|radiance (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
+# Env: VIBE_BACKEND=llama|radiance (default backend), VIBE_IP (same as --ip),
+#      VIBE_KEEP_HOST=1, PI=<pi binary>
 #   llama:    PORT (default 11434), ALIAS (model id, default qwen4-35b-a3b), CTX (default
-#             131072), VIBE_LOG, plus anything host-llama.sh reads (KV_TYPE, MTP_N, MMPROJ, ...)
+#             131072), LLAMA_API_KEY (needed if the server was started with one), VIBE_LOG,
+#             plus anything host-llama.sh reads (KV_TYPE, MTP_N, MMPROJ, ...)
 #   radiance: VIBE_RADIANCE_PORT (default 11435), ALIAS, CTX (default 131072),
+#             RADIANCE_API_KEY (needed if the server was started with one),
 #             VIBE_RADIANCE_LOG, plus anything host-radiance.sh reads
 #             (KV_TYPE, MTP_N, VISION_PLACEMENT, HOST_POOL_MIB, ...)
 #
@@ -29,7 +38,8 @@
 # (~/.cache/local-vibe/agent-llama, .../agent-radiance) that symlinks everything
 # from ~/.pi/agent (auth, MCP, packages, sessions, ...) except models.json and
 # settings.json, which are regenerated with a "local" or "radiance" provider
-# merged in. The provider's model id follows ALIAS and its contextWindow follows CTX.
+# merged in. The provider's model id, contextWindow and image support are read from
+# the server; ALIAS and CTX are the fallbacks.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -43,13 +53,33 @@ case "$BACKEND" in
   *) echo "vibe: unknown backend '$BACKEND' (use llama or radiance)" >&2; exit 2 ;;
 esac
 
+# --ip HOST[:PORT]: use a server on another machine instead of starting one here.
+REMOTE="${VIBE_IP:-}"
+case "${1:-}" in
+  --ip) [ $# -ge 2 ] || { echo "vibe: --ip needs an address" >&2; exit 2; }; REMOTE="$2"; shift 2 ;;
+  --ip=*) REMOTE="${1#--ip=}"; shift ;;
+esac
+
 PI="${PI:-$(command -v pi || echo "$HOME/.local/bin/pi")}"
 [ -x "$PI" ] || { echo "vibe: pi not found (looked for '$PI'); set PI=..." >&2; exit 1; }
 
+# server_url <default port>: this machine, or the --ip address (with its own port, if given).
+server_url() {
+  case "$REMOTE" in
+    "")  echo "http://127.0.0.1:$1" ;;
+    *:*) echo "http://$REMOTE" ;;
+    *)   echo "http://$REMOTE:$1" ;;
+  esac
+}
 LLAMA_PORT="${PORT:-11434}"
-LLAMA_URL="http://127.0.0.1:$LLAMA_PORT"
 RAD_PORT="${VIBE_RADIANCE_PORT:-11435}"
+# The backend not in use is always checked on this machine (it would hold our GPU).
+LLAMA_URL="http://127.0.0.1:$LLAMA_PORT"
 RAD_URL="http://127.0.0.1:$RAD_PORT"
+case "$BACKEND" in
+  llama)    LLAMA_URL="$(server_url "$LLAMA_PORT")" ;;
+  radiance) RAD_URL="$(server_url "$RAD_PORT")" ;;
+esac
 llama_healthy() { curl -sf "$LLAMA_URL/health" 2>/dev/null | grep -q '"ok"'; }
 # radiance's /health: {"status":"ok","models":{"<id>":"resident"}} once the model is loaded.
 radiance_healthy() { curl -sf "$RAD_URL/health" 2>/dev/null | grep -q '"resident"'; }
@@ -126,12 +156,12 @@ mirror_agent_dir() {
 # Build an overlay agent dir for a local Qwen4 server: your models.json /
 # settings.json plus a Qwen4 provider (made the default) whose contextWindow
 # follows the server's context size.
-# Usage: qwen_overlay <overlay> <provider> <display name> <base url> <model id> <ctx> <images 0|1>
+# Usage: qwen_overlay <overlay> <provider> <display name> <base url> <model id> <ctx> <images 0|1> [api key]
 qwen_overlay() {
   local src_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
   mirror_agent_dir "$src_dir" "$1"
   SRC_DIR="$src_dir" OVERLAY="$1" PROVIDER="$2" DISPLAY_NAME="$3" BASE_URL="$4" \
-  MODEL_ID="$5" CTX="$6" IMAGES="$7" \
+  MODEL_ID="$5" CTX="$6" IMAGES="$7" API_KEY="${8:-}" \
   python3 -I - <<'PY' || { echo "vibe: could not build the Pi config for $2" >&2; exit 1; }
 import json, os
 
@@ -175,7 +205,7 @@ if os.environ["IMAGES"] == "1":
 provider = {
     "baseUrl": os.environ["BASE_URL"],
     "api": "openai-completions",
-    "apiKey": "none",
+    "apiKey": os.environ["API_KEY"] or "none",
     "compat": {
         "supportsStore": False,
         "supportsDeveloperRole": False,
@@ -205,17 +235,56 @@ PY
   export PI_CODING_AGENT_DIR="$1"
 }
 
+# server_info <url> <api key>: print "<model id> <context size> <images 0|1>" as the
+# server reports them, "-" for any it doesn't. Exits with a message on a key error.
+#   /v1/models  id (both servers); max_model_len (radiance)
+#   /props      default_generation_settings.n_ctx, modalities.vision (llama.cpp)
+server_info() {
+  API_KEY="$2" python3 -I - "$1" <<'PY'
+import json, os, sys, urllib.error, urllib.request
+base = sys.argv[1]
+
+def get(path):
+    req = urllib.request.Request(base + path)
+    if os.environ["API_KEY"]:
+        req.add_header("Authorization", "Bearer " + os.environ["API_KEY"])
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=10))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise SystemExit("vibe: the server at %s wants an API key: set %s to its key"
+                             % (base, os.environ.get("KEY_VAR", "the API key")))
+        return {}
+    except (OSError, ValueError):
+        return {}
+
+cards = get("/v1/models").get("data") or [{}]
+props = get("/props")
+model = cards[0].get("id")
+ctx = cards[0].get("max_model_len") or (props.get("default_generation_settings") or {}).get("n_ctx")
+vision = (props.get("modalities") or {}).get("vision")
+print(model or "-", ctx or "-", "-" if vision is None else int(bool(vision)))
+PY
+}
+
 # ---------------------------------------------------------------- llama.cpp
 run_llama() {
   local log="${VIBE_LOG:-$HERE/logs/llama-server.log}"
   local model="${ALIAS:-qwen4-35b-a3b}"
   local ctx="${CTX:-131072}"
   local overlay="${VIBE_LLAMA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe/agent-llama}"
-  # host-llama.sh runs text-only when MMPROJ is set but empty.
+  # Fallback if the server doesn't say: host-llama.sh runs text-only when MMPROJ is set but empty.
   local images=1
   [ "${MMPROJ-unset}" = "" ] && images=0
 
-  if llama_healthy; then
+  if [ -n "$REMOTE" ]; then
+    # Another machine's server: never start or stop it, and its GPU isn't ours to check.
+    llama_healthy || {
+      echo "vibe: no ready llama-server at $LLAMA_URL. On that machine, run: ./host-llama.sh" >&2
+      exit 1
+    }
+    echo "vibe: using llama-server on $LLAMA_URL" >&2
+  elif llama_healthy; then
     echo "vibe: using llama-server already running on $LLAMA_URL" >&2
   else
     if radiance_up; then
@@ -227,7 +296,7 @@ run_llama() {
     else
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting llama-server (log: $log)..." >&2
-      PORT="$LLAMA_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
+      HOST=127.0.0.1 PORT="$LLAMA_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
       SERVER_PID=$!
       STARTED=llama
     fi
@@ -245,9 +314,19 @@ run_llama() {
     echo "vibe: model loaded" >&2
   fi
 
-  qwen_overlay "$overlay" local "Qwen4 35B-A3B (local llama.cpp)" "$LLAMA_URL/v1" "$model" "$ctx" "$images"
+  local info served_id served_ctx served_images
+  info="$(KEY_VAR=LLAMA_API_KEY server_info "$LLAMA_URL" "${LLAMA_API_KEY:-}")" || exit 1
+  read -r served_id served_ctx served_images <<<"$info"
+  [ "$served_id" != - ] && model="$served_id"
+  [ "$served_ctx" != - ] && ctx="$served_ctx"
+  [ "$served_images" != - ] && images="$served_images"
 
-  echo "vibe: pi → local/$model @ $LLAMA_URL/v1" >&2
+  local where=local
+  [ -n "$REMOTE" ] && where="$REMOTE"
+  qwen_overlay "$overlay" local "Qwen4 35B-A3B (llama.cpp @ $where)" "$LLAMA_URL/v1" "$model" "$ctx" "$images" \
+    "${LLAMA_API_KEY:-}"
+
+  echo "vibe: pi → local/$model @ $LLAMA_URL/v1 (context $ctx)" >&2
   run_pi --provider local --model "$model" "$@"
 }
 
@@ -258,7 +337,14 @@ run_radiance() {
   local ctx="${CTX:-131072}"
   local overlay="${VIBE_RADIANCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe/agent-radiance}"
 
-  if radiance_healthy; then
+  if [ -n "$REMOTE" ]; then
+    # Another machine's server: never start or stop it, and its GPU isn't ours to check.
+    radiance_healthy || {
+      echo "vibe: no ready radiance at $RAD_URL. On that machine, run: ./host-radiance.sh" >&2
+      exit 1
+    }
+    echo "vibe: using radiance on $RAD_URL" >&2
+  elif radiance_healthy; then
     echo "vibe: using radiance already running on $RAD_URL" >&2
   else
     if llama_healthy; then
@@ -270,7 +356,7 @@ run_radiance() {
     else
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting radiance (log: $log)..." >&2
-      PORT="$RAD_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-radiance.sh" </dev/null >"$log" 2>&1 &
+      HOST=127.0.0.1 PORT="$RAD_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-radiance.sh" </dev/null >"$log" 2>&1 &
       SERVER_PID=$!
       STARTED=radiance
     fi
@@ -289,9 +375,20 @@ run_radiance() {
     echo "vibe: model loaded" >&2
   fi
 
-  qwen_overlay "$overlay" radiance "Qwen4 35B-A3B (local radiance)" "$RAD_URL/v1" "$model" "$ctx" 1
+  # Take the model id and context size from the server, so they match however it was
+  # started (here or elsewhere).
+  local info served_id served_ctx served_images
+  info="$(KEY_VAR=RADIANCE_API_KEY server_info "$RAD_URL" "${RADIANCE_API_KEY:-}")" || exit 1
+  read -r served_id served_ctx served_images <<<"$info"
+  [ "$served_id" != - ] && model="$served_id"
+  [ "$served_ctx" != - ] && ctx="$served_ctx"
 
-  echo "vibe: pi → radiance/$model @ $RAD_URL/v1" >&2
+  local where=local
+  [ -n "$REMOTE" ] && where="$REMOTE"
+  qwen_overlay "$overlay" radiance "Qwen4 35B-A3B (radiance @ $where)" "$RAD_URL/v1" "$model" "$ctx" 1 \
+    "${RADIANCE_API_KEY:-}"
+
+  echo "vibe: pi → radiance/$model @ $RAD_URL/v1 (context $ctx)" >&2
   run_pi --provider radiance --model "$model" "$@"
 }
 

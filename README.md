@@ -17,6 +17,8 @@ vibe                  # llama.cpp
 vibe radiance         # radiance
 vibe -c               # continue the last Pi session (llama.cpp)
 vibe radiance -c      # continue the last Pi session (radiance)
+vibe --ip 192.168.0.147            # llama.cpp on another machine (see below)
+vibe radiance --ip 192.168.0.147   # radiance on another machine
 vibe --thinking off   # any other args go straight to pi
 ```
 
@@ -99,9 +101,9 @@ pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
   (`--override-tensor per_layer_token_embd=CPU`), so it costs RAM, not VRAM. To use a
   more precise table from the repo's `engram/` folder, set `PLE=<path>`.
 - You don't need to configure Pi: each run writes a `local` provider into an overlay at
-  `~/.cache/local-vibe/agent-llama`, and `~/.pi/agent` is never modified. Its model id
-  follows `ALIAS` and its `contextWindow` follows `CTX`, so set `CTX` when you run
-  `vibe` (`CTX=196608 vibe`), not by editing `host-llama.sh`. `pi/models.json` holds
+  `~/.cache/local-vibe/agent-llama`, and `~/.pi/agent` is never modified. Its model id,
+  `contextWindow` and image support are read from the running server, so they always
+  match it (`CTX=196608 vibe` just works). `pi/models.json` holds
   the same provider at the defaults, for running `pi` without `vibe.sh`.
 - Thinking: Pi's `--thinking off|low|high|xhigh` is sent as Qwen4's `reasoning_effort`
   (Pi's `minimal`/`medium` aren't supported). The default is `high`, Qwen4's own default.
@@ -139,7 +141,7 @@ scripts/hfget.sh davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4 \
 - radiance listens on port 11435 (`VIBE_RADIANCE_PORT`), so it can't be mistaken for
   llama-server. You don't need to configure Pi: each run writes a `radiance` provider into
   an overlay at `~/.cache/local-vibe/agent-radiance`, and `~/.pi/agent` is never modified.
-  Its `contextWindow` follows `CTX`.
+  Its model id and `contextWindow` are read from the running server.
 - The defaults are tuned for a 20 GB RX 7900 XT with 32 GB RAM: 128K context (int8 KV,
   1.6 GiB), the vision tower in pinned RAM (`VISION_PLACEMENT=ram`; the GPU reads it once
   per image), and the 19 GiB n-gram table read in place from the NVMe. About 1 GiB of
@@ -152,3 +154,31 @@ scripts/hfget.sh davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4 \
   startup then fails with "out of memory".
 - Turn on Resizable BAR ("Above 4G Decoding" + "Re-Size BAR Support"). Without it,
   radiance keeps kernel arguments in system RAM and every launch reads them over PCIe.
+
+## Using a server on another machine
+
+Run the model on the machine with the GPU, and Pi (with its tools, files and shell) on
+another machine on the LAN. On the GPU machine, run a host script with a key. Run by
+hand, the host scripts listen on all interfaces (`HOST=127.0.0.1` limits them to the
+machine itself); servers that `vibe.sh` starts listen on 127.0.0.1 only.
+
+```bash
+LLAMA_API_KEY=<secret> ./host-llama.sh          # llama.cpp, port 11434
+RADIANCE_API_KEY=<secret> ./host-radiance.sh    # radiance, port 11435
+```
+
+On the other machine, which needs Pi and a checkout of this repo but no GPU or server:
+
+```bash
+LLAMA_API_KEY=<secret> ./vibe.sh --ip 192.168.0.147
+RADIANCE_API_KEY=<secret> ./vibe.sh radiance --ip 192.168.0.147   # --ip host:port also works
+```
+
+- `vibe.sh` never starts or stops a server given with `--ip`. `VIBE_IP` is the same as
+  `--ip`, e.g. to make it the default on a laptop.
+- The model id, `contextWindow` and image support are read from the server, so `CTX`,
+  `MMPROJ` and the like only need setting on the GPU machine.
+- Without a key, the host scripts still serve, with a warning: anyone who can reach the
+  port can use the model. The key travels as plain HTTP on the LAN. Over the internet,
+  use a VPN or an SSH tunnel (`ssh -L 11434:127.0.0.1:11434 gpu-box`, then
+  `--ip 127.0.0.1`) instead of opening the port.

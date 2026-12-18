@@ -7,6 +7,11 @@
 #   CTX=196608 ./host-llama.sh                       # 192K: fits, but only ~0.7 GB VRAM headroom
 #   MMPROJ= ./host-llama.sh                          # text-only
 #   MMPROJ_OFFLOAD=1 ./host-llama.sh                 # vision on GPU (fast images, less VRAM)
+#
+# Run by hand, it listens on all interfaces, so other machines on the LAN can use it
+# (`vibe.sh --ip <this machine>`). Set a key; the clients set the same LLAMA_API_KEY:
+#   LLAMA_API_KEY=<secret> ./host-llama.sh
+#   HOST=127.0.0.1 ./host-llama.sh                   # this machine only (what vibe.sh does)
 set -euo pipefail
 
 LLAMA_DIR="${LLAMA_DIR:-$HOME/Development/ai/tools/llama-cpp}"
@@ -22,8 +27,18 @@ PLE="${PLE:-}"
 # Vision projector. Set MMPROJ= (empty) to run text-only.
 MMPROJ="${MMPROJ-$MODEL_DIR/mmproj-F16.gguf}"
 ALIAS="${ALIAS:-qwen4-35b-a3b}"
-HOST="${HOST:-127.0.0.1}"
+HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-11434}"
+# If set, requests must carry it (Authorization: Bearer). llama-server reads it from
+# the environment, so it never appears on the command line.
+if [[ -n "${LLAMA_API_KEY:-}" ]]; then
+  export LLAMA_API_KEY
+else
+  unset LLAMA_API_KEY
+  if [[ "$HOST" != 127.* && "$HOST" != localhost && "$HOST" != ::1 ]]; then
+    echo "host: WARNING: listening on $HOST with no LLAMA_API_KEY; anyone who can reach port $PORT can use the model" >&2
+  fi
+fi
 
 CTX="${CTX:-131072}"       # 128K: ~19.4 GB VRAM incl. desktop (~1 GB free). Each
                            # extra 64K costs ~0.35 GB; 256K leaves <0.4 GB, too tight.
