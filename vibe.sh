@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # vibe.sh — run the Pi coding agent against a local model server.
 #
-# Usage: vibe.sh [llama|radiance|strata] [pi args...]   (backend defaults to llama)
+# Usage: vibe.sh [llama|radiance] [pi args...]   (backend defaults to llama)
 #   vibe.sh                   llama.cpp (Qwen4-35B-A3B)
 #   vibe.sh radiance          radiance (Qwen4-35B-A3B IQ4R-V4, ROCm)
-#   vibe.sh strata            Strata (the model of STRATA_PRESET)
 #   vibe.sh -c                continue the last Pi session (llama.cpp)
 #   vibe.sh --thinking xhigh  Qwen4 effort: off | low | high (default) | xhigh
 #
@@ -19,31 +18,29 @@
 # Servers run in their own session (setsid), so stray Ctrl+C presses never reach
 # them directly; only this script starts and stops them.
 #
-# Env: VIBE_BACKEND=llama|radiance|strata (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
-#   strata:   STRATA_PRESET, VIBE_THINKING, VIBE_MAX_TOKENS, VIBE_IMAGES, STRATA_API_KEY
+# Env: VIBE_BACKEND=llama|radiance (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
 #   llama:    PORT (default 11434), ALIAS (model id, default qwen4-35b-a3b), CTX (default
 #             131072), VIBE_LOG, plus anything host-llama.sh reads (KV_TYPE, MTP_N, MMPROJ, ...)
 #   radiance: VIBE_RADIANCE_PORT (default 11435), ALIAS, CTX (default 131072),
 #             VIBE_RADIANCE_LOG, plus anything host-radiance.sh reads
 #             (KV_TYPE, MTP_N, VISION_PLACEMENT, HOST_POOL_MIB, ...)
 #
-# No mode modifies ~/.pi/agent: each builds an overlay agent dir
-# (~/.cache/local-vibe/agent-llama, .../agent-radiance, .../agent for Strata) that
-# symlinks everything from ~/.pi/agent (auth, MCP, packages, sessions, ...) except
-# models.json and settings.json, which are regenerated with a "local", "radiance"
-# or "strata" provider merged in. For llama and radiance, the provider's model id
-# follows ALIAS and its contextWindow follows CTX.
+# Neither mode modifies ~/.pi/agent: each builds an overlay agent dir
+# (~/.cache/local-vibe/agent-llama, .../agent-radiance) that symlinks everything
+# from ~/.pi/agent (auth, MCP, packages, sessions, ...) except models.json and
+# settings.json, which are regenerated with a "local" or "radiance" provider
+# merged in. The provider's model id follows ALIAS and its contextWindow follows CTX.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 BACKEND="${VIBE_BACKEND:-llama}"
 case "${1:-}" in
-  strata|llama|radiance) BACKEND="$1"; shift ;;
+  llama|radiance) BACKEND="$1"; shift ;;
 esac
 case "$BACKEND" in
-  strata|llama|radiance) ;;
-  *) echo "vibe: unknown backend '$BACKEND' (use llama, radiance or strata)" >&2; exit 2 ;;
+  llama|radiance) ;;
+  *) echo "vibe: unknown backend '$BACKEND' (use llama or radiance)" >&2; exit 2 ;;
 esac
 
 PI="${PI:-$(command -v pi || echo "$HOME/.local/bin/pi")}"
@@ -54,7 +51,6 @@ LLAMA_URL="http://127.0.0.1:$LLAMA_PORT"
 RAD_PORT="${VIBE_RADIANCE_PORT:-11435}"
 RAD_URL="http://127.0.0.1:$RAD_PORT"
 llama_healthy() { curl -sf "$LLAMA_URL/health" 2>/dev/null | grep -q '"ok"'; }
-strata_up() { command -v strata >/dev/null && "$HERE/host-strata.sh" status >/dev/null 2>&1; }
 # radiance's /health: {"status":"ok","models":{"<id>":"resident"}} once the model is loaded.
 radiance_healthy() { curl -sf "$RAD_URL/health" 2>/dev/null | grep -q '"resident"'; }
 radiance_up() { pgrep -f 'build/bin/radiance --config' >/dev/null || radiance_healthy; }
@@ -72,9 +68,8 @@ wait_pid() {
 }
 
 # Stop whatever we started when the script exits (quit, Ctrl+C, error).
-STARTED=""          # "strata", "llama" or "radiance" once we start a server
-LLAMA_PID=""        # llama-server or radiance (its own session leader)
-START_PID=""        # host-strata.sh start (its own session leader)
+STARTED=""          # "llama" or "radiance" once we start a server
+SERVER_PID=""       # llama-server or radiance (its own session leader)
 cleanup() {
   local rc=$?
   trap - EXIT TERM HUP
@@ -84,30 +79,13 @@ cleanup() {
     [ -n "$STARTED" ] && echo "vibe: leaving the $STARTED server running (VIBE_KEEP_HOST=1)" >&2
     exit "$rc"
   fi
-  local stop_pid=""
-  case "$STARTED" in
-    strata)
-      # Cancel a launch that is still loading, then stop it, detached from the terminal.
-      [ -n "$START_PID" ] && kill -TERM -- "-$START_PID" 2>/dev/null || true
-      echo "vibe: stopping Strata... (Ctrl+C: return now, it keeps stopping in the background)" >&2
-      setsid "$HERE/host-strata.sh" stop </dev/null >/dev/null 2>&1 &
-      stop_pid=$!
-      ;;
-    llama|radiance)
-      if [ -n "$LLAMA_PID" ] && kill -0 "$LLAMA_PID" 2>/dev/null; then
-        echo "vibe: stopping $STARTED... (Ctrl+C: return now, it keeps stopping in the background)" >&2
-        kill -TERM -- "-$LLAMA_PID" 2>/dev/null || kill -TERM "$LLAMA_PID" 2>/dev/null || true
-        stop_pid=$LLAMA_PID
-      fi
-      ;;
-  esac
-  if [ -n "$stop_pid" ]; then
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "vibe: stopping $STARTED... (Ctrl+C: return now, it keeps stopping in the background)" >&2
+    kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill -TERM "$SERVER_PID" 2>/dev/null || true
     local src=0
-    wait_pid "$stop_pid" || src=$?
+    wait_pid "$SERVER_PID" || src=$?
     if [ "$src" = 130 ] && [ "$INTERRUPTED" = 1 ]; then
       echo "vibe: still stopping in the background" >&2
-    elif [ "$STARTED" = strata ] && [ "$src" != 0 ]; then
-      echo "vibe: could not stop Strata; run $HERE/host-strata.sh stop" >&2
     else
       echo "vibe: stopped" >&2
     fi
@@ -240,10 +218,6 @@ run_llama() {
   if llama_healthy; then
     echo "vibe: using llama-server already running on $LLAMA_URL" >&2
   else
-    if strata_up; then
-      echo "vibe: Strata is running and holds the GPU; stop it first: $HERE/host-strata.sh stop" >&2
-      exit 1
-    fi
     if radiance_up; then
       echo "vibe: radiance is running and holds the GPU; stop it first" >&2
       exit 1
@@ -254,13 +228,13 @@ run_llama() {
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting llama-server (log: $log)..." >&2
       PORT="$LLAMA_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
-      LLAMA_PID=$!
+      SERVER_PID=$!
       STARTED=llama
     fi
 
     for _ in $(seq 1 180); do
       llama_healthy && break
-      if [ -n "$LLAMA_PID" ] && ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+      if [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "vibe: llama-server exited during startup. Last log lines:" >&2
         tail -20 "$log" >&2
         exit 1
@@ -277,125 +251,6 @@ run_llama() {
   run_pi --provider local --model "$model" "$@"
 }
 
-# ---------------------------------------------------------------- Strata
-run_strata() {
-  command -v strata >/dev/null || { echo "vibe: 'strata' not found on PATH" >&2; exit 1; }
-  local src_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-  local overlay="${VIBE_STRATA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe/agent}"
-
-  if ! strata_up; then
-    if llama_healthy; then
-      echo "vibe: llama-server is running on $LLAMA_URL and holds the GPU; stop it first" >&2
-      exit 1
-    fi
-    if radiance_up; then
-      echo "vibe: radiance is running and holds the GPU; stop it first" >&2
-      exit 1
-    fi
-    STARTED=strata
-    # Background + wait so Ctrl+C cancels at once; output minus the API key line.
-    setsid "$HERE/host-strata.sh" start </dev/null > >(grep --line-buffered -v 'sk-strata' >&2) &
-    START_PID=$!
-    wait "$START_PID" || true
-    START_PID=""
-    strata_up || { echo "vibe: Strata failed to start (see 'strata logs')" >&2; exit 1; }
-  fi
-
-  # Live connection settings (URL, model id, context) from the running launch.
-  local connect_json
-  if ! connect_json="$(strata connect pi --output json 2>/dev/null)"; then
-    echo "vibe: could not read the Strata connection — is 'strata launch' running?" >&2
-    exit 1
-  fi
-
-  # The JSON output masks the key, so read it from the running launch's config
-  # (the --config file of the serve.server process). STRATA_API_KEY overrides.
-  local launch_cfg
-  launch_cfg="$(pgrep -af 'serve\.server .*--config' | sed -n 's/.*--config \([^ ]*\).*/\1/p' | head -n1 || true)"
-  if [ -z "${STRATA_API_KEY:-}" ] && [ ! -r "$launch_cfg" ]; then
-    echo "vibe: no running Strata server found, or set STRATA_API_KEY" >&2
-    exit 1
-  fi
-
-  mirror_agent_dir "$src_dir" "$overlay"
-
-  # Generate merged models.json / settings.json; prints "<baseUrl> <modelId>".
-  local base_url model_id
-  read -r base_url model_id < <(
-    CONNECT_JSON="$connect_json" LAUNCH_CFG="$launch_cfg" SRC_DIR="$src_dir" OVERLAY="$overlay" \
-    VIBE_THINKING="${VIBE_THINKING:-medium}" VIBE_MAX_TOKENS="${VIBE_MAX_TOKENS:-16384}" \
-    python3 -I - <<'PY'
-import json, os
-
-connect = json.loads(os.environ["CONNECT_JSON"])
-if not connect.get("ok"):
-    raise SystemExit("vibe: strata connect reported a problem")
-files = {os.path.basename(f["path"]): json.loads(f["text"]) for f in connect["files"]}
-src, out = os.environ["SRC_DIR"], os.environ["OVERLAY"]
-
-def load(name):
-    try:
-        with open(os.path.join(src, name)) as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return {}
-
-def write(name, data):
-    path = os.path.join(out, name)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(data, fh, indent=2)
-    os.replace(path + ".tmp", path)
-
-# models.json: your providers + strata's provider
-strata_provider = files["models.json"]["providers"]["strata"]
-launch = {}
-if os.path.isfile(os.environ.get("LAUNCH_CFG", "")):
-    with open(os.environ["LAUNCH_CFG"]) as fh:
-        launch = json.load(fh)
-strata_provider["apiKey"] = os.environ.get("STRATA_API_KEY") or launch["api_key"]
-# `strata connect pi` always advertises text-only input, even when the launch
-# runs the picture reader (strata-vision). Without "image" pi won't send images.
-images = os.environ.get("VIBE_IMAGES", "auto")
-has_vision = bool(launch.get("vision")) if images == "auto" else images == "1"
-for m in strata_provider["models"]:
-    # Strata's default 4096 output cap is tight for a coding agent writing files.
-    m["maxTokens"] = max(m.get("maxTokens", 0), int(os.environ["VIBE_MAX_TOKENS"]))
-    if has_vision:
-        m["input"] = sorted(set(m.get("input", ["text"])) | {"image"}, key=["text", "image"].index)
-        # Shrink big screenshots before upload: the CPU reader is slow on large images.
-        m.setdefault("inputLimits", {"images": {"resize": {
-            "maxWidth": 1568, "maxHeight": 1568, "maxBytes": 1048576, "jpegQuality": 85}}})
-models = load("models.json")
-models.setdefault("providers", {})["strata"] = strata_provider
-write("models.json", models)
-
-# settings.json: your settings + strata's defaults
-settings = load("settings.json")
-settings.update(files["settings.json"])
-settings["defaultThinkingLevel"] = os.environ["VIBE_THINKING"]
-settings["enabledModels"] = ["strata/*"]
-write("settings.json", settings)
-
-print(strata_provider["baseUrl"], strata_provider["models"][0]["id"])
-PY
-  )
-  [ -n "${model_id:-}" ] || { echo "vibe: could not build the Pi config for Strata" >&2; exit 1; }
-
-  # Fail fast if the server isn't answering (key read from the overlay file, not argv).
-  python3 -I - "$base_url" "$overlay/models.json" <<'PY' || { echo "vibe: Strata at $base_url is not responding" >&2; exit 1; }
-import json, sys, urllib.request
-base, models_path = sys.argv[1], sys.argv[2]
-key = json.load(open(models_path))["providers"]["strata"]["apiKey"]
-req = urllib.request.Request(base.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"})
-urllib.request.urlopen(req, timeout=5).read()
-PY
-
-  echo "vibe: pi → strata/$model_id @ $base_url" >&2
-  export PI_CODING_AGENT_DIR="$overlay"
-  run_pi --provider strata --model "$model_id" "$@"
-}
-
 # ---------------------------------------------------------------- radiance
 run_radiance() {
   local log="${VIBE_RADIANCE_LOG:-$HERE/logs/radiance.log}"
@@ -406,10 +261,6 @@ run_radiance() {
   if radiance_healthy; then
     echo "vibe: using radiance already running on $RAD_URL" >&2
   else
-    if strata_up; then
-      echo "vibe: Strata is running and holds the GPU; stop it first: $HERE/host-strata.sh stop" >&2
-      exit 1
-    fi
     if llama_healthy; then
       echo "vibe: llama-server is running on $LLAMA_URL and holds the GPU; stop it first" >&2
       exit 1
@@ -420,14 +271,14 @@ run_radiance() {
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting radiance (log: $log)..." >&2
       PORT="$RAD_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-radiance.sh" </dev/null >"$log" 2>&1 &
-      LLAMA_PID=$!
+      SERVER_PID=$!
       STARTED=radiance
     fi
 
     # Loading takes about a minute (a cold page cache makes it longer).
     for _ in $(seq 1 300); do
       radiance_healthy && break
-      if [ -n "$LLAMA_PID" ] && ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+      if [ -n "$SERVER_PID" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "vibe: radiance exited during startup. Errors and warnings from the log:" >&2
         grep -E '^(E|W) ' "$log" | tail -10 >&2 || tail -20 "$log" >&2
         exit 1

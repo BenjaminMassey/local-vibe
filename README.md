@@ -1,12 +1,11 @@
 # local-vibe
 
-The [Pi](https://pi.dev/) coding agent against a local model, with one of three backends:
+The [Pi](https://pi.dev/) coding agent against a local model, with one of two backends:
 
 | Backend | Server | Model |
 |---|---|---|
 | `llama` (default) | llama.cpp `llama-server` (Vulkan) | Qwen4-35B-A3B (Unsloth UD-IQ3_S) |
 | `radiance` | [radiance](https://codeberg.org/StillDeadcode/radiance) (ROCm/HIP) | Qwen4-35B-A3B (IQ4R-V4) |
-| `strata` | Strata (`strata launch`) | whatever its preset launches |
 
 ## Usage
 
@@ -16,18 +15,17 @@ alias vibe='/path/to/vibe.sh'   # in ~/.bashrc
 cd some/project
 vibe                  # llama.cpp
 vibe radiance         # radiance
-vibe strata           # Strata
 vibe -c               # continue the last Pi session (llama.cpp)
-vibe strata -c        # continue the last Pi session (Strata)
+vibe radiance -c      # continue the last Pi session (radiance)
 vibe --thinking off   # any other args go straight to pi
 ```
 
 `vibe.sh` starts the server if needed, opens Pi in the current directory, and
 stops the server when Pi exits (only if it started it; `VIBE_KEEP_HOST=1` keeps it
-running). The backends share the GPU, so it refuses to start one while another
-is running. All of them use the same Pi sessions, so `-c` works across backends.
+running). The backends share the GPU, so it refuses to start one while the other
+is running. Both use the same Pi sessions, so `-c` works across backends.
 
-Set `VIBE_BACKEND=radiance` (or `strata`) to change the default backend.
+Set `VIBE_BACKEND=radiance` to change the default backend.
 
 **Keys:**
 
@@ -43,7 +41,6 @@ Extra Ctrl+C presses can't interrupt a shutdown: the server runs in its own sess
 | File | Purpose |
 |---|---|
 | `vibe.sh` | Launcher (see the header for all env options) |
-| `host-strata.sh` | `start` / `stop` / `status` / `restart` a Strata preset (`STRATA_PRESET`, default `Gyro-M 128K`) |
 | `host-llama.sh` | Runs `llama-server` with tuned settings (`CTX`, `KV_TYPE`, `MTP_N`, `MMPROJ`, `PORT`, ...). Log: `logs/llama-server.log` |
 | `host-radiance.sh` | Writes a radiance config (`~/.cache/local-vibe/radiance.yaml`) and runs radiance (`CTX`, `KV_TYPE`, `MTP_N`, `VISION_PLACEMENT`, `HOST_POOL_MIB`, `PORT`, ...). Log: `logs/radiance.log` |
 | `pi/` | Example Pi config: `models.json` (the `local` llama.cpp provider, for running `pi` by hand), `settings.json`, `web-search.json` |
@@ -80,27 +77,7 @@ cp pi/models.json pi/settings.json pi/web-search.json ~/.pi/agent/
 
 `vibe.sh` finds `pi` on PATH, then at `~/.local/bin/pi`. Set `PI=` to use another path.
 
-### 2a. Strata
-
-Install Strata with the installer from [Niko1221/Strata](https://github.com/Niko1221/Strata)
-(read the script first). It links `strata` into `~/.local/bin`:
-
-```bash
-curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
-strata launch
-```
-
-In the `strata launch` screens, pick a model and size, and save it as a preset
-named `Gyro-M 128K` (or set `STRATA_PRESET` to your preset's name). The first run
-downloads the engine and model and tunes it. Then stop it with `strata launch --stop`,
-so `vibe.sh` can start and stop it itself.
-
-- To use a different preset, set `STRATA_PRESET`. List presets with
-  `strata launch --list-presets`.
-- You don't need to configure Pi for Strata. Each run writes the `strata` provider into
-  an overlay at `~/.cache/local-vibe/agent`, and `~/.pi/agent` is never modified.
-
-### 2b. llama.cpp
+### 2a. llama.cpp
 
 Default paths are set in `host-llama.sh`. Override them with `LLAMA_DIR`, `MODEL_DIR`,
 `QUANT`, `MODEL` and `MMPROJ` (`MMPROJ=` with no value runs text-only).
@@ -140,7 +117,7 @@ pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
   off, it is required: without it, decode speed drops by about 6x. With ReBAR on it
   shouldn't matter; `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM= vibe` runs without it.
 
-### 2c. radiance
+### 2b. radiance
 
 Needs ROCm 7.2+ in `/opt/rocm` and a source build of radiance in
 `~/Development/ai/tools/radiance` (override with `RADIANCE_DIR` or `RADIANCE_BIN`).
