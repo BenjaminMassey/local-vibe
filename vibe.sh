@@ -21,17 +21,18 @@
 #
 # Env: VIBE_BACKEND=llama|radiance|strata (default backend), VIBE_KEEP_HOST=1, PI=<pi binary>
 #   strata:   STRATA_PRESET, VIBE_THINKING, VIBE_MAX_TOKENS, VIBE_IMAGES, STRATA_API_KEY
-#   llama:    PORT (default 11434), ALIAS (model id, default qwen4-35b-a3b), VIBE_LOG,
-#             plus anything host-llama.sh reads (CTX, KV_TYPE, MTP_N, MMPROJ, ...)
+#   llama:    PORT (default 11434), ALIAS (model id, default qwen4-35b-a3b), CTX (default
+#             131072), VIBE_LOG, plus anything host-llama.sh reads (KV_TYPE, MTP_N, MMPROJ, ...)
 #   radiance: VIBE_RADIANCE_PORT (default 11435), ALIAS, CTX (default 131072),
 #             VIBE_RADIANCE_LOG, plus anything host-radiance.sh reads
 #             (KV_TYPE, MTP_N, VISION_PLACEMENT, HOST_POOL_MIB, ...)
 #
-# Strata and radiance modes do NOT modify ~/.pi/agent: each builds an overlay
-# agent dir (~/.cache/local-vibe/agent, .../agent-radiance) that symlinks
-# everything from ~/.pi/agent (auth, MCP, packages, sessions, ...) except
-# models.json and settings.json, which are regenerated with a "strata" or
-# "radiance" provider merged in.
+# No mode modifies ~/.pi/agent: each builds an overlay agent dir
+# (~/.cache/local-vibe/agent-llama, .../agent-radiance, .../agent for Strata) that
+# symlinks everything from ~/.pi/agent (auth, MCP, packages, sessions, ...) except
+# models.json and settings.json, which are regenerated with a "local", "radiance"
+# or "strata" provider merged in. For llama and radiance, the provider's model id
+# follows ALIAS and its contextWindow follows CTX.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -144,10 +145,97 @@ mirror_agent_dir() {
   done
 }
 
+# Build an overlay agent dir for a local Qwen4 server: your models.json /
+# settings.json plus a Qwen4 provider (made the default) whose contextWindow
+# follows the server's context size.
+# Usage: qwen_overlay <overlay> <provider> <display name> <base url> <model id> <ctx> <images 0|1>
+qwen_overlay() {
+  local src_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+  mirror_agent_dir "$src_dir" "$1"
+  SRC_DIR="$src_dir" OVERLAY="$1" PROVIDER="$2" DISPLAY_NAME="$3" BASE_URL="$4" \
+  MODEL_ID="$5" CTX="$6" IMAGES="$7" \
+  python3 -I - <<'PY' || { echo "vibe: could not build the Pi config for $2" >&2; exit 1; }
+import json, os
+
+src, out = os.environ["SRC_DIR"], os.environ["OVERLAY"]
+name = os.environ["PROVIDER"]
+
+def load(fname):
+    try:
+        with open(os.path.join(src, fname)) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+def write(fname, data):
+    path = os.path.join(out, fname)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh, indent=2)
+    os.replace(path + ".tmp", path)
+
+ctx = int(os.environ["CTX"])
+model = {
+    "id": os.environ["MODEL_ID"],
+    "name": os.environ["DISPLAY_NAME"],
+    "reasoning": True,
+    "thinkingLevelMap": {"off": "off", "minimal": None, "low": "low",
+                         "medium": None, "high": "high", "xhigh": "xhigh"},
+    "input": ["text", "image"] if os.environ["IMAGES"] == "1" else ["text"],
+    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    # Must match the server's context size (CTX), or compaction triggers at the wrong point.
+    "contextWindow": ctx,
+    "maxTokens": min(32768, ctx // 4),
+    "samplingParams": {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
+                       "min_p": 0.0, "presence_penalty": 0.0},
+    "samplingParamsByThinkingLevel": {
+        "off": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}},
+}
+if os.environ["IMAGES"] == "1":
+    model["inputLimits"] = {"images": {"resize": {"maxWidth": 1568, "maxHeight": 1568,
+                                                  "maxBytes": 1048576, "jpegQuality": 85}}}
+provider = {
+    "baseUrl": os.environ["BASE_URL"],
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {
+        "supportsStore": False,
+        "supportsDeveloperRole": False,
+        "supportsReasoningEffort": False,
+        "supportsUsageInStreaming": True,
+        "supportsStrictMode": False,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+            "enable_thinking": {"$var": "thinking.enabled"},
+            "reasoning_effort": {"$var": "thinking.effort"},
+            "preserve_thinking": True,
+        },
+    },
+    "models": [model],
+}
+models = load("models.json")
+models.setdefault("providers", {})[name] = provider
+write("models.json", models)
+
+settings = load("settings.json")
+settings["defaultProvider"] = name
+settings["defaultModel"] = os.environ["MODEL_ID"]
+settings["enabledModels"] = [name + "/*"]
+write("settings.json", settings)
+PY
+  export PI_CODING_AGENT_DIR="$1"
+}
+
 # ---------------------------------------------------------------- llama.cpp
 run_llama() {
   local log="${VIBE_LOG:-$HERE/logs/llama-server.log}"
   local model="${ALIAS:-qwen4-35b-a3b}"
+  local ctx="${CTX:-131072}"
+  local overlay="${VIBE_LLAMA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe/agent-llama}"
+  # host-llama.sh runs text-only when MMPROJ is set but empty.
+  local images=1
+  [ "${MMPROJ-unset}" = "" ] && images=0
 
   if llama_healthy; then
     echo "vibe: using llama-server already running on $LLAMA_URL" >&2
@@ -165,7 +253,7 @@ run_llama() {
     else
       mkdir -p "$(dirname "$log")"
       echo "vibe: starting llama-server (log: $log)..." >&2
-      PORT="$LLAMA_PORT" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
+      PORT="$LLAMA_PORT" ALIAS="$model" CTX="$ctx" setsid "$HERE/host-llama.sh" </dev/null >"$log" 2>&1 &
       LLAMA_PID=$!
       STARTED=llama
     fi
@@ -182,6 +270,8 @@ run_llama() {
     llama_healthy || { echo "vibe: llama-server did not become healthy in 180s; see $log" >&2; exit 1; }
     echo "vibe: model loaded" >&2
   fi
+
+  qwen_overlay "$overlay" local "Qwen4 35B-A3B (local llama.cpp)" "$LLAMA_URL/v1" "$model" "$ctx" "$images"
 
   echo "vibe: pi → local/$model @ $LLAMA_URL/v1" >&2
   run_pi --provider local --model "$model" "$@"
@@ -311,7 +401,6 @@ run_radiance() {
   local log="${VIBE_RADIANCE_LOG:-$HERE/logs/radiance.log}"
   local model="${ALIAS:-qwen4-35b-a3b}"
   local ctx="${CTX:-131072}"
-  local src_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
   local overlay="${VIBE_RADIANCE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/local-vibe/agent-radiance}"
 
   if radiance_healthy; then
@@ -349,81 +438,9 @@ run_radiance() {
     echo "vibe: model loaded" >&2
   fi
 
-  mirror_agent_dir "$src_dir" "$overlay"
-
-  # Your models.json / settings.json plus a "radiance" provider: the same Qwen4
-  # setup as the llama.cpp "local" provider, at radiance's URL.
-  RAD_BASE="$RAD_URL/v1" MODEL_ID="$model" CTX="$ctx" SRC_DIR="$src_dir" OVERLAY="$overlay" \
-  python3 -I - <<'PY' || { echo "vibe: could not build the Pi config for radiance" >&2; exit 1; }
-import json, os
-
-src, out = os.environ["SRC_DIR"], os.environ["OVERLAY"]
-
-def load(name):
-    try:
-        with open(os.path.join(src, name)) as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return {}
-
-def write(name, data):
-    path = os.path.join(out, name)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(data, fh, indent=2)
-    os.replace(path + ".tmp", path)
-
-ctx = int(os.environ["CTX"])
-provider = {
-    "baseUrl": os.environ["RAD_BASE"],
-    "api": "openai-completions",
-    "apiKey": "none",
-    "compat": {
-        "supportsStore": False,
-        "supportsDeveloperRole": False,
-        "supportsReasoningEffort": False,
-        "supportsUsageInStreaming": True,
-        "supportsStrictMode": False,
-        "maxTokensField": "max_tokens",
-        "thinkingFormat": "chat-template",
-        "chatTemplateKwargs": {
-            "enable_thinking": {"$var": "thinking.enabled"},
-            "reasoning_effort": {"$var": "thinking.effort"},
-            "preserve_thinking": True,
-        },
-    },
-    "models": [{
-        "id": os.environ["MODEL_ID"],
-        "name": "Qwen4 35B-A3B (local radiance)",
-        "reasoning": True,
-        "thinkingLevelMap": {"off": "off", "minimal": None, "low": "low",
-                             "medium": None, "high": "high", "xhigh": "xhigh"},
-        "input": ["text", "image"],
-        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        # Must match the server's max-model-len (CTX), or compaction triggers at the wrong point.
-        "contextWindow": ctx,
-        "maxTokens": min(32768, ctx // 4),
-        "samplingParams": {"temperature": 1.0, "top_p": 0.95, "top_k": 20,
-                           "min_p": 0.0, "presence_penalty": 0.0},
-        "samplingParamsByThinkingLevel": {
-            "off": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}},
-        "inputLimits": {"images": {"resize": {"maxWidth": 1568, "maxHeight": 1568,
-                                              "maxBytes": 1048576, "jpegQuality": 85}}},
-    }],
-}
-models = load("models.json")
-models.setdefault("providers", {})["radiance"] = provider
-write("models.json", models)
-
-settings = load("settings.json")
-settings["defaultProvider"] = "radiance"
-settings["defaultModel"] = os.environ["MODEL_ID"]
-settings["enabledModels"] = ["radiance/*"]
-write("settings.json", settings)
-PY
+  qwen_overlay "$overlay" radiance "Qwen4 35B-A3B (local radiance)" "$RAD_URL/v1" "$model" "$ctx" 1
 
   echo "vibe: pi → radiance/$model @ $RAD_URL/v1" >&2
-  export PI_CODING_AGENT_DIR="$overlay"
   run_pi --provider radiance --model "$model" "$@"
 }
 

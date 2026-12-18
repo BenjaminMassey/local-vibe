@@ -46,7 +46,7 @@ Extra Ctrl+C presses can't interrupt a shutdown: the server runs in its own sess
 | `host-strata.sh` | `start` / `stop` / `status` / `restart` a Strata preset (`STRATA_PRESET`, default `Gyro-M 128K`) |
 | `host-llama.sh` | Runs `llama-server` with tuned settings (`CTX`, `KV_TYPE`, `MTP_N`, `MMPROJ`, `PORT`, ...). Log: `logs/llama-server.log` |
 | `host-radiance.sh` | Writes a radiance config (`~/.cache/local-vibe/radiance.yaml`) and runs radiance (`CTX`, `KV_TYPE`, `MTP_N`, `VISION_PLACEMENT`, `HOST_POOL_MIB`, `PORT`, ...). Log: `logs/radiance.log` |
-| `pi/` | Example Pi config: `models.json` (the `local` llama.cpp provider), `settings.json`, `web-search.json` |
+| `pi/` | Example Pi config: `models.json` (the `local` llama.cpp provider, for running `pi` by hand), `settings.json`, `web-search.json` |
 
 ## Setup
 
@@ -121,20 +121,24 @@ pipx run --spec huggingface_hub hf download unsloth/Qwen4-35B-A3B-GGUF \
   the 20B n-gram "engram" table, which `host-llama.sh` keeps in system RAM
   (`--override-tensor per_layer_token_embd=CPU`), so it costs RAM, not VRAM. To use a
   more precise table from the repo's `engram/` folder, set `PLE=<path>`.
-- `pi/models.json` defines the `local` provider: `http://127.0.0.1:11434/v1`, model
-  `qwen4-35b-a3b`, `contextWindow: 131072`. **If you change `CTX` in `host-llama.sh`,
-  change `contextWindow` to match.** Otherwise compaction triggers at the wrong point.
+- You don't need to configure Pi: each run writes a `local` provider into an overlay at
+  `~/.cache/local-vibe/agent-llama`, and `~/.pi/agent` is never modified. Its model id
+  follows `ALIAS` and its `contextWindow` follows `CTX`, so set `CTX` when you run
+  `vibe` (`CTX=196608 vibe`), not by editing `host-llama.sh`. `pi/models.json` holds
+  the same provider at the defaults, for running `pi` without `vibe.sh`.
 - Thinking: Pi's `--thinking off|low|high|xhigh` is sent as Qwen4's `reasoning_effort`
   (Pi's `minimal`/`medium` aren't supported). The default is `high`, Qwen4's own default.
   Sampling follows Qwen's recommendations (thinking: temp 1.0, top-p 0.95; off: temp 0.7,
   top-p 0.8, presence penalty 1.5).
 - The defaults are tuned for a 20 GB GPU: 128K context (~19.4 GB VRAM incl. desktop),
-  q8_0 KV cache, and the vision projector on CPU. Measured: ~74 tok/s decode, ~60 tok/s
-  and ~1,000 tok/s prefill at 124K tokens. `CTX=196608` also fits with ~0.7 GB to spare.
+  q8_0 KV cache, and the vision projector on CPU. Measured (Resizable BAR off): ~74 tok/s
+  decode on short contexts; at 124K tokens, ~60 tok/s decode and ~1,000 tok/s prefill.
+  `CTX=196608` also fits with ~0.7 GB to spare.
 - MTP speculative decoding is off (`MTP_N=0`): with only 3B active parameters, it was
   slower here (~46 tok/s at `MTP_N=3`).
-- With Resizable BAR off, keep `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` (the script's
-  default). Without it, decode speed drops by about 6x.
+- `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` is the script's default. With Resizable BAR
+  off, it is required: without it, decode speed drops by about 6x. With ReBAR on it
+  shouldn't matter; `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM= vibe` runs without it.
 
 ### 2c. radiance
 
